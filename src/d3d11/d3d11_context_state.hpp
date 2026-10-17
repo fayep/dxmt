@@ -182,11 +182,13 @@ struct D3D11ContextState {
   BOOL predicate_value = FALSE;
 };
 
-// TODO: implement it properly
+// The pipeline state a context swaps in and out with SwapDeviceContextState.
 class MTLD3D11DeviceContextState
     : public MTLD3D11DeviceChild<ID3DDeviceContextState> {
 
 public:
+  D3D11ContextState state = {};
+
   MTLD3D11DeviceContextState(MTLD3D11Device *pDevice)
       : MTLD3D11DeviceChild<ID3DDeviceContextState>(pDevice) {}
 

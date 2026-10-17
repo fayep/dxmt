@@ -1907,7 +1907,32 @@ public:
   void
   STDMETHODCALLTYPE
   SwapDeviceContextState(ID3DDeviceContextState *pState, ID3DDeviceContextState **ppPreviousState) override {
-    UNIMPLEMENTED("SwapDeviceContextState");
+    std::lock_guard<mutex_t> lock(mutex);
+
+    InitReturnPtr(ppPreviousState);
+    // The state the context started with belongs to no object until the first swap.
+    if (!context_state_object_)
+      context_state_object_ = new MTLD3D11DeviceContextState(device);
+    if (ppPreviousState)
+      *ppPreviousState = context_state_object_.ref();
+
+    auto next = static_cast<MTLD3D11DeviceContextState *>(pState);
+    if (!next || next == context_state_object_.ptr())
+      return;
+
+    // Moved rather than copied (the bindings are move-only): while an object is current its state
+    // lives in state_, and it goes back into the object when the object is swapped out.
+    context_state_object_->state = std::move(state_);
+    state_ = std::move(next->state);
+    next->state = {};
+    context_state_object_ = next;
+
+    // As after a command list that restores state: clear what the encoder has bound, and bind
+    // the new state's resources again. Pipelines are rebuilt for the next draw.
+    ResetEncodingContextState();
+    RestoreEncodingContextState();
+    dirty_state.set(DirtyState::DepthStencilState, DirtyState::RasterizerState,
+                    DirtyState::BlendFactorAndStencilRef, DirtyState::Viewport, DirtyState::Scissors);
   }
 
   void
@@ -5156,6 +5181,8 @@ public:
 
 protected:
   D3D11ContextState state_;
+  // The state object state_ belongs to, once SwapDeviceContextState has been called.
+  Com<MTLD3D11DeviceContextState> context_state_object_;
   D3D11UserDefinedAnnotation annotation_;
   MTLD3D11ContextExt<ContextInternalState> ext_;
   uint64_t max_object_threadgroups_;
