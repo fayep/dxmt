@@ -52,7 +52,9 @@ public:
     // Reference for the thread function
     this->incRef();
 
-    m_handle = ::CreateThread(nullptr, 0x100000, ThreadFn::threadProc, this,
+    // Shader compilation (LLVM) recurses deeply on these threads; 1 MB overflowed under x86
+    // emulation (FEX) on large shaders. Only a reservation, so it costs nothing until used.
+    m_handle = ::CreateThread(nullptr, 0x1000000, ThreadFn::threadProc, this,
                               STACK_SIZE_PARAM_IS_A_RESERVATION, nullptr);
 
     if (m_handle == nullptr)
