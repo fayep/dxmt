@@ -7,7 +7,7 @@ project('dxmt', ['c', 'cpp'], version : 'v0.1', meson_version: '>=1.3.0', defaul
 
 fs = import('fs')
 
-dxmt_crossbuild = meson.is_cross_build()
+dxmt_crossbuild = meson.is_cross_build() and host_machine.system() == 'windows'
 
 cpp = meson.get_compiler('cpp')
 cc = meson.get_compiler('c')
@@ -113,15 +113,17 @@ else
 endif
 
 xcrun = find_program('xcrun')
+# Metal shaders for the platform the code runs on (the native build can target visionOS)
+metal_sdk = host_machine.subsystem() == 'xros' ? 'xros' : 'macosx'
 
 metalir_generator = generator(xcrun,
   output    : [ '@BASENAME@.air'],
-  arguments : [ '-sdk', 'macosx', 'metal', '-o', '@OUTPUT@', '-c', '@INPUT@', '@EXTRA_ARGS@'],
+  arguments : [ '-sdk', metal_sdk, 'metal', '-o', '@OUTPUT@', '-c', '@INPUT@', '@EXTRA_ARGS@'],
 )
 
 metallib_generator = generator(xcrun,
   output    : [ '@BASENAME@.metallib'],
-  arguments : [ '-sdk', 'macosx', 'metallib', '-o', '@OUTPUT@', '@INPUT@'],
+  arguments : [ '-sdk', metal_sdk, 'metallib', '-o', '@OUTPUT@', '@INPUT@'],
 )
 
 xxd = find_program('xxd')

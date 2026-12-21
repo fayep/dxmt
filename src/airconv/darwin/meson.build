@@ -13,6 +13,10 @@ llvm_ld_flags_darwin = [
   '-L'+join_paths(native_llvm_path, 'lib'),
   '-lm', '-lz', '-lcurses', '-lxml2'
 ]
+if host_machine.subsystem() == 'xros'
+  # LLVM built for visionOS without zlib, terminfo or libxml2
+  llvm_ld_flags_darwin = [ '-L'+join_paths(native_llvm_path, 'lib') ]
+endif
 
 if native_llvm_path.startswith('/usr/local/opt') or native_llvm_path.startswith('/opt/homebrew/opt')
   homebrew_prefix = native_llvm_path.startswith('/opt/homebrew/opt') ? '/opt/homebrew' : '/usr/local'

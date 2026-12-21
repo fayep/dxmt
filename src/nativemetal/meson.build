@@ -13,6 +13,13 @@ winemetal_ld_args = [
   '-lsqlite3',
 ]
 
+if host_machine.subsystem() == 'xros'
+  winemetal_ld_args = [
+    '-framework', 'CoreFoundation', '-framework', 'Metal', '-framework', 'Foundation',
+    '-framework', 'CoreGraphics', '-framework', 'QuartzCore', '-framework', 'MetalFX', '-lsqlite3',
+  ]
+endif
+
 winemetal_dll = shared_library('winemetal', winemetal_src,
   name_prefix         : '',
   dependencies        : [ airconv_dep_darwin ],

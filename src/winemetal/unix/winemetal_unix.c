@@ -1,13 +1,25 @@
 #include <stdatomic.h>
 #include <dlfcn.h>
+#include <TargetConditionals.h>
+#if TARGET_OS_OSX
 #import <Cocoa/Cocoa.h>
 #import <ColorSync/ColorSync.h>
+#else
+// visionOS (the native in-process build): no displays, screens or windows to ask; one SDR "display"
+#import <Foundation/Foundation.h>
+typedef uint32_t CGDirectDisplayID;
+#define kCGNullDirectDisplay 0
+#define CGMainDisplayID() ((CGDirectDisplayID)1)
+#endif
 #import <CoreFoundation/CFRunLoop.h>
 #import <Metal/Metal.h>
 #import <MetalFX/MetalFX.h>
 #import <QuartzCore/QuartzCore.h>
-#include "objc/objc-runtime.h"
+#include <objc/runtime.h>
+#include <objc/message.h>
+#if TARGET_OS_OSX
 #include <bootstrap.h>
+#endif
 #include <mach/mach_port.h>
 #define WINEMETAL_API
 #include "../winemetal_thunks.h"
@@ -1293,12 +1305,19 @@ _MTLTexture_replaceRegion(void *obj) {
   return STATUS_SUCCESS;
 }
 
+#if TARGET_OS_OSX
 static NTSTATUS
 _MTLBuffer_didModifyRange(void *obj) {
   struct unixcall_generic_obj_uint64_uint64_ret *params = obj;
   [(id<MTLBuffer>)params->handle didModifyRange:NSMakeRange(params->arg, params->ret)];
   return STATUS_SUCCESS;
 }
+#else
+static NTSTATUS
+_MTLBuffer_didModifyRange(void *obj) {
+  return STATUS_SUCCESS;   // unified memory: nothing to flush
+}
+#endif
 
 static NTSTATUS
 _MTLCommandBuffer_presentDrawable(void *obj) {
@@ -1417,6 +1436,7 @@ static const int SIGNALS[] = {
 #endif
 };
 
+#if TARGET_OS_OSX
 static NTSTATUS
 _MTLDevice_newTemporalScaler(void *obj) {
   struct unixcall_mtldevice_newfxtemporalscaler *params = obj;
@@ -1459,6 +1479,14 @@ _MTLDevice_newTemporalScaler(void *obj) {
   [desc release];
   return STATUS_SUCCESS;
 }
+#else
+static NTSTATUS
+_MTLDevice_newTemporalScaler(void *obj) {
+  struct unixcall_mtldevice_newfxtemporalscaler *params = obj;
+  params->ret = 0;   // no MetalFX temporal scaler on visionOS
+  return STATUS_SUCCESS;
+}
+#endif
 
 static NTSTATUS
 _MTLDevice_newSpatialScaler(void *obj) {
@@ -1476,6 +1504,7 @@ _MTLDevice_newSpatialScaler(void *obj) {
   return STATUS_SUCCESS;
 }
 
+#if TARGET_OS_OSX
 static NTSTATUS
 _MTLCommandBuffer_encodeTemporalScale(void *obj) {
   struct unixcall_mtlcommandbuffer_temporal_scale *params = obj;
@@ -1500,6 +1529,12 @@ _MTLCommandBuffer_encodeTemporalScale(void *obj) {
   [scaler encodeToCommandBuffer:cmdbuf];
   return STATUS_SUCCESS;
 }
+#else
+static NTSTATUS
+_MTLCommandBuffer_encodeTemporalScale(void *obj) {
+  return STATUS_SUCCESS;
+}
+#endif
 
 static NTSTATUS
 _MTLCommandBuffer_encodeSpatialScale(void *obj) {
@@ -1613,12 +1648,21 @@ _MTLDevice_supportsFXSpatialScaler(void *obj) {
   return STATUS_SUCCESS;
 }
 
+#if TARGET_OS_OSX
 static NTSTATUS
 _MTLDevice_supportsFXTemporalScaler(void *obj) {
   struct unixcall_generic_obj_uint64_ret *params = obj;
   params->ret = [MTLFXTemporalScalerDescriptor supportsDevice:(id<MTLDevice>)params->handle];
   return STATUS_SUCCESS;
 }
+#else
+static NTSTATUS
+_MTLDevice_supportsFXTemporalScaler(void *obj) {
+  struct unixcall_generic_obj_uint64_ret *params = obj;
+  params->ret = 0;
+  return STATUS_SUCCESS;
+}
+#endif
 
 static NTSTATUS
 _MetalLayer_setProps(void *obj) {
@@ -1630,7 +1674,9 @@ _MetalLayer_setProps(void *obj) {
     layer.opaque = props->opaque;
     layer.framebufferOnly = props->framebuffer_only;
     layer.contentsScale = props->contents_scale;
+#if TARGET_OS_OSX
     layer.displaySyncEnabled = props->display_sync_enabled;
+#endif
     layer.drawableSize = CGSizeMake(props->drawable_width, props->drawable_height);
     layer.pixelFormat = to_metal_pixel_format(props->pixel_format);
   });
@@ -1646,7 +1692,11 @@ _MetalLayer_getProps(void *obj) {
   props->opaque = layer.opaque;
   props->framebuffer_only = layer.framebufferOnly;
   props->contents_scale = layer.contentsScale;
+#if TARGET_OS_OSX
   props->display_sync_enabled = layer.displaySyncEnabled;
+#else
+  props->display_sync_enabled = 1;
+#endif
   props->drawable_height = layer.drawableSize.height;
   props->drawable_width = layer.drawableSize.width;
   props->pixel_format = layer.pixelFormat;
@@ -2290,6 +2340,7 @@ _WMTGetPrimaryDisplayId(void *obj) {
   return STATUS_SUCCESS;
 }
 
+#if TARGET_OS_OSX
 static NTSTATUS
 _WMTGetSecondaryDisplayId(void *obj) {
   struct unixcall_generic_obj_ret *params = obj;
@@ -2394,6 +2445,31 @@ _WMTGetDisplayDescription(void *obj) {
   return STATUS_SUCCESS;
 }
 
+#else
+static NTSTATUS
+_WMTGetSecondaryDisplayId(void *obj) {
+  struct unixcall_generic_obj_ret *params = obj;
+  params->ret = kCGNullDirectDisplay;
+  return STATUS_SUCCESS;
+}
+
+static NTSTATUS
+_WMTGetDisplayDescription(void *obj) {
+  struct unixcall_generic_obj_ptr_noret *params = obj;
+  struct WMTDisplayDescription *desc_out = params->arg.ptr;
+  memset(desc_out, 0, sizeof *desc_out);
+  // sRGB / Rec.709 primaries, D65
+  desc_out->red_primaries[0] = 0.64f; desc_out->red_primaries[1] = 0.33f;
+  desc_out->green_primaries[0] = 0.30f; desc_out->green_primaries[1] = 0.60f;
+  desc_out->blue_primaries[0] = 0.15f; desc_out->blue_primaries[1] = 0.06f;
+  desc_out->white_points[0] = 0.3127f; desc_out->white_points[1] = 0.3290f;
+  desc_out->maximum_edr_color_component_value = 1.0;
+  desc_out->maximum_reference_edr_color_component_value = 0.0;
+  desc_out->maximum_potential_edr_color_component_value = 1.0;
+  return STATUS_SUCCESS;
+}
+#endif
+
 struct DisplaySetting {
   uint64_t version;
   enum WMTColorSpace colorspace;
@@ -2410,6 +2486,7 @@ _MetalLayer_getEDRValue(void *obj) {
   value->maximum_edr_color_component_value = 1.0;
   value->maximum_potential_edr_color_component_value = 1.0;
 
+#if TARGET_OS_OSX
   if (![layer.delegate isKindOfClass:NSView.class])
     return STATUS_SUCCESS;
 
@@ -2425,6 +2502,9 @@ _MetalLayer_getEDRValue(void *obj) {
   value->maximum_edr_color_component_value =
       layer.wantsExtendedDynamicRangeContent ? screen.maximumExtendedDynamicRangeColorComponentValue : 1.0;
   value->maximum_potential_edr_color_component_value = screen.maximumPotentialExtendedDynamicRangeColorComponentValue;
+#else
+  (void)layer;
+#endif
 
   return STATUS_SUCCESS;
 }
@@ -2485,6 +2565,10 @@ _WMTQueryDisplaySettingForLayer(void *obj) {
   struct WMTHDRMetadata *hdr_metadata_out = params->hdr_metadata.ptr;
 
   params->version = 0;
+#if !TARGET_OS_OSX
+  (void)layer; (void)hdr_metadata_out;
+  return STATUS_SUCCESS;
+#else
   if (![layer.delegate isKindOfClass:NSView.class])
     return STATUS_SUCCESS;
 
@@ -2508,6 +2592,7 @@ _WMTQueryDisplaySettingForLayer(void *obj) {
       screen.maximumPotentialExtendedDynamicRangeColorComponentValue;
 
   return STATUS_SUCCESS;
+#endif
 }
 
 static NTSTATUS
@@ -2641,8 +2726,10 @@ static NTSTATUS
 _MTLBuffer_updateContents(void *obj) {
   struct unixcall_mtlbuffer_updatecontents *params = obj;
   memcpy((void *)((char *)[(id<MTLBuffer>)params->buffer contents] + params->offset), params->data.ptr, params->length);
+#if TARGET_OS_OSX
   if ([(id<MTLBuffer>)params->buffer storageMode] == MTLStorageModeManaged)
     [(id<MTLBuffer>)params->buffer didModifyRange:NSMakeRange(params->offset, params->length)];
+#endif
   return STATUS_SUCCESS;
 }
 
@@ -2733,6 +2820,7 @@ _MTLDevice_newSharedTexture(void *obj) {
   return STATUS_SUCCESS;
 }
 
+#if TARGET_OS_OSX
 /* Private API to register a mach port with the bootstrap server */
 extern kern_return_t bootstrap_register2(mach_port_t bp, name_t service_name, mach_port_t sp, int flags);
 
@@ -2762,6 +2850,21 @@ _WMTBootstrapLookUp(void *obj) {
   params->mach_port = rp;
   return ret;
 }
+
+#else
+// No cross-process sharing on visionOS: everything is in one process.
+static NTSTATUS
+_WMTBootstrapRegister(void *obj) {
+  return STATUS_UNSUCCESSFUL;
+}
+
+static NTSTATUS
+_WMTBootstrapLookUp(void *obj) {
+  struct unixcall_bootstrap *params = obj;
+  params->mach_port = 0;
+  return STATUS_UNSUCCESSFUL;
+}
+#endif
 
 @protocol MTLDeviceSPI <MTLDevice>
 
