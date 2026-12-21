@@ -4067,6 +4067,12 @@ public:
           auto dst_format = dst_->pixelFormat();
           auto src = enc.access(src_, cmd.Src.MipLevel, cmd.Src.ArraySlice, ResourceAccess::Read);
           auto dst = enc.access(dst_, cmd.Dst.MipLevel, cmd.Dst.ArraySlice, ResourceAccess::Write);
+          if (enc.fove_)
+            enc.foveCopy(src_.ptr(), dst_.ptr(),
+                         cmd.Src.MipLevel == 0 && cmd.Dst.MipLevel == 0 && !cmd.SrcOrigin.x && !cmd.SrcOrigin.y &&
+                             !cmd.DstOrigin.x && !cmd.DstOrigin.y && cmd.SrcSize.width == src_->width() &&
+                             cmd.SrcSize.height == src_->height() && src_->width() == dst_->width() &&
+                             src_->height() == dst_->height());
           if (Forget_sRGB(dst_format) != Forget_sRGB(src_format) || cmd.DimensionIncompatible) {
 
             // bitcast, using a temporary buffer
@@ -4586,6 +4592,18 @@ public:
         info.render_target_width = render_target_width;
         info.render_target_array_length = render_target_array;
         info.tile_barrier_pso_key.raster_sample_count = sample_count;
+
+        if (ctx.fove_) {
+          ArgumentEncodingContext::FoveAttachment fa[9];
+          unsigned n = 0;
+          for (auto &rtv : rtvs.span())
+            if (rtv.PixelFormat != WMTPixelFormatInvalid)
+              fa[n++] = {rtv.Texture.ptr(), TextureViewKey(rtv.viewId), true};
+          if (dsv.Texture.ptr())
+            fa[n++] = {dsv.Texture.ptr(), TextureViewKey(dsv.viewId),
+                       (dsv.ReadOnlyFlags & dsv_planar_flags) != dsv_planar_flags};
+          ctx.foveRenderPass(info, fa, n);
+        }
       });
     }
 

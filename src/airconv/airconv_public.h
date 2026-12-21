@@ -237,7 +237,25 @@ enum SM50_SHADER_METAL_VERSION {
 enum SM50_SHADER_FLAG {
   SM50_SHADER_FLAG_SAMPLE_NAN_TO_ZERO = 1 << 0,
   SM50_SHADER_FLAG_DEFUSE_FMA = 1 << 1,
+  /* Foveated rendering: pixel shaders take a rate-map parameter buffer at
+     SM50_FOVE_BUFFER_POSITION and remap SV_Position from physical to screen;
+     pixel and compute shaders take one at SM50_FOVE_BUFFER_TEXTURE and remap
+     the coordinates of reads from 2D textures whose metadata has bit 63 set
+     (the texture is in physical layout) from screen to physical. */
+  SM50_SHADER_FLAG_FOVEATE = 1 << 2,
+  /* with SM50_SHADER_FLAG_FOVEATE: the buffers hold DXMT's per-axis lookup tables (SM50_FOVE_TABLE_*)
+     instead of a rasterization_rate_map_data, decoded inline with two loads per axis */
+  SM50_SHADER_FLAG_FOVEATE_TABLE = 1 << 3,
 };
+
+/* SM50_SHADER_FLAG_FOVEATE_TABLE buffer: uint32 header[8] = { screen w, screen h, physical w, physical h, ... },
+   then float s2p_x[w + 1], s2p_y[h + 1], p2s_x[pw + 1], p2s_y[ph + 1] (the mapping at integer coordinates,
+   linear in between). w == 0 is the identity. */
+#define SM50_FOVE_TABLE_HEADER 8
+
+#define SM50_FOVE_BUFFER_POSITION 20
+#define SM50_FOVE_BUFFER_TEXTURE 21
+#define SM50_FOVE_METADATA_PHYSICAL (1ull << 63)
 
 struct SM50_SHADER_COMMON_DATA {
   void *next;

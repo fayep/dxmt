@@ -151,6 +151,95 @@ public:
   std::map<RangeId, UnorderedAccessViewInfo> UAVs;
 };
 
+uint32_t
+fove_define_map_argument(air::FunctionSignatureBuilder &func_signature, uint32_t index, const char *name, bool table) {
+  return func_signature.DefineInput(air::ArgumentBindingBuffer{
+      .buffer_size = {},
+      .location_index = index,
+      .array_size = 1,
+      .memory_access = air::MemoryAccess::read,
+      .address_space = table ? air::AddressSpace::device : air::AddressSpace::constant,
+      .type = air::msl_uint,
+      .arg_name = name,
+  });
+}
+
+/* one axis of a SM50_FOVE_TABLE_* lookup: table[off + i] .. table[off + i + 1] linearly, i = floor(clamp(x, 0, n)) */
+static llvm::Value *
+fove_table_axis(llvm::IRBuilderBase &ir, llvm::Value *table, llvm::Value *x, llvm::Value *n, llvm::Value *off) {
+  auto F32 = ir.getFloatTy();
+  auto n1 = ir.CreateSelect(ir.CreateICmpEQ(n, ir.getInt32(0)), ir.getInt32(1), n);
+  auto nf = ir.CreateUIToFP(n1, F32);
+  auto xc = ir.CreateSelect(ir.CreateFCmpOLT(x, llvm::ConstantFP::get(F32, 0.0)), llvm::ConstantFP::get(F32, 0.0), x);
+  xc = ir.CreateSelect(ir.CreateFCmpOGT(xc, nf), nf, xc);
+  auto i = ir.CreateFPToUI(xc, ir.getInt32Ty());
+  auto last = ir.CreateSub(n1, ir.getInt32(1));
+  i = ir.CreateSelect(ir.CreateICmpUGT(i, last), last, i);
+  auto f = ir.CreateFSub(xc, ir.CreateUIToFP(i, F32));
+  auto idx = ir.CreateAdd(off, i);
+  auto pa = ir.CreateGEP(F32, table, idx);
+  auto pb = ir.CreateGEP(F32, table, ir.CreateAdd(idx, ir.getInt32(1)));
+  auto a = ir.CreateLoad(F32, pa);
+  auto b = ir.CreateLoad(F32, pb);
+  return ir.CreateFAdd(a, ir.CreateFMul(ir.CreateFSub(b, a), f));
+}
+
+llvm::Value *
+fove_map_coordinates(
+    llvm::IRBuilderBase &builder, llvm::Module &module, llvm::Value *map, llvm::Value *coord, bool to_physical,
+    bool table
+) {
+  auto &Context = module.getContext();
+  if (table) {
+    auto &ir = builder;
+    auto I32 = ir.getInt32Ty();
+    auto F32 = ir.getFloatTy();
+    auto hdr = ir.CreatePointerCast(map, I32->getPointerTo(1));
+    auto tab = ir.CreatePointerCast(map, F32->getPointerTo(1));
+    auto W = ir.CreateLoad(I32, ir.CreateGEP(I32, hdr, ir.getInt32(0)));
+    auto H = ir.CreateLoad(I32, ir.CreateGEP(I32, hdr, ir.getInt32(1)));
+    auto PW = ir.CreateLoad(I32, ir.CreateGEP(I32, hdr, ir.getInt32(2)));
+    auto PH = ir.CreateLoad(I32, ir.CreateGEP(I32, hdr, ir.getInt32(3)));
+    auto off_sx = ir.getInt32(SM50_FOVE_TABLE_HEADER);
+    auto off_sy = ir.CreateAdd(off_sx, ir.CreateAdd(W, ir.getInt32(1)));
+    auto off_px = ir.CreateAdd(off_sy, ir.CreateAdd(H, ir.getInt32(1)));
+    auto off_py = ir.CreateAdd(off_px, ir.CreateAdd(PW, ir.getInt32(1)));
+    auto x = ir.CreateExtractElement(coord, (uint64_t)0);
+    auto y = ir.CreateExtractElement(coord, (uint64_t)1);
+    llvm::Value *rx, *ry;
+    if (to_physical) {
+      rx = fove_table_axis(ir, tab, x, W, off_sx);
+      ry = fove_table_axis(ir, tab, y, H, off_sy);
+    } else {
+      rx = fove_table_axis(ir, tab, x, PW, off_px);
+      ry = fove_table_axis(ir, tab, y, PH, off_py);
+    }
+    llvm::Value *r = llvm::UndefValue::get(coord->getType());
+    r = ir.CreateInsertElement(r, rx, (uint64_t)0);
+    r = ir.CreateInsertElement(r, ry, (uint64_t)1);
+    return ir.CreateSelect(ir.CreateICmpEQ(W, ir.getInt32(0)), coord, r);
+  }
+  auto TyMap = llvm::Type::getInt8PtrTy(Context, 2);
+  auto TyCoord = llvm::FixedVectorType::get(llvm::Type::getFloatTy(Context), 2);
+  auto Attrs = llvm::AttributeList::get(
+      Context,
+      {
+          {2U, llvm::Attribute::get(Context, llvm::Attribute::AttrKind::NoCapture)},
+          {2U, llvm::Attribute::get(Context, llvm::Attribute::AttrKind::ReadOnly)},
+          {~0U, llvm::Attribute::get(Context, llvm::Attribute::AttrKind::ArgMemOnly)},
+          {~0U, llvm::Attribute::get(Context, llvm::Attribute::AttrKind::NoUnwind)},
+          {~0U, llvm::Attribute::get(Context, llvm::Attribute::AttrKind::ReadOnly)},
+          {~0U, llvm::Attribute::get(Context, llvm::Attribute::AttrKind::WillReturn)},
+      }
+  );
+  auto Fn = module.getOrInsertFunction(
+      to_physical ? "air.map_screen_to_physical_coordinates.v2f32.p2i8.i32"
+                  : "air.map_physical_to_screen_coordinates.v2f32.p2i8.i32",
+      llvm::FunctionType::get(TyCoord, {TyCoord, TyMap, builder.getInt32Ty()}, false), Attrs
+  );
+  return builder.CreateCall(Fn, {coord, builder.CreatePointerCast(map, TyMap), builder.getInt32(0)});
+}
+
 std::unique_ptr<BindingMap>
 setup_binding_table2(
     const ShaderInfo *shader_info, air::FunctionSignatureBuilder &func_signature, llvm::Module &module,

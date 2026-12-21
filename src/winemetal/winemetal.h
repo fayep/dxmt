@@ -696,6 +696,7 @@ struct WMTRenderPassInfo {
   uint32_t render_target_height;
   uint32_t render_target_width;
   obj_handle_t visibility_buffer;
+  obj_handle_t rasterization_rate_map; /* MTLRasterizationRateMap, 0 = none (foveation) */
 };
 
 WINEMETAL_API obj_handle_t MTLCommandBuffer_renderCommandEncoder(obj_handle_t cmdbuf, struct WMTRenderPassInfo *info);
@@ -2147,5 +2148,27 @@ WINEMETAL_API void MTLTexture_getBytes(
     obj_handle_t texture, struct WMTOrigin origin, struct WMTSize size, uint64_t level, uint64_t slice,
     struct WMTMemoryPointer data, uint64_t bytes_per_row, uint64_t bytes_per_image
 );
+
+/* Foveation: a one-layer MTLRasterizationRateMap of screen size screen_width x screen_height built from
+   h_count horizontal and v_count vertical rate samples (floats in (0,1]); ret_buffer is a shared MTLBuffer
+   holding its parameter data (what a shader's rasterization_rate_map_data argument binds). Both are 0 when the
+   device cannot (no rate-map support). */
+struct WMTRateMapInfo {
+  uint32_t screen_width;
+  uint32_t screen_height;
+  uint32_t h_count;
+  uint32_t v_count;
+  struct WMTMemoryPointer h_curve;
+  struct WMTMemoryPointer v_curve;
+  obj_handle_t ret_map;
+  obj_handle_t ret_buffer;
+  uint32_t ret_physical_width;
+  uint32_t ret_physical_height;
+  /* optional, floats: the mapping at integer coordinates, s2p_x[screen_width + 1], s2p_y[screen_height + 1],
+     p2s_x[physical width + 1], p2s_y[physical height + 1]; room for 2 * (w + 1) + 2 * (h + 1) */
+  struct WMTMemoryPointer tables;
+};
+
+WINEMETAL_API void MTLDevice_newRasterizationRateMap(obj_handle_t device, struct WMTRateMapInfo *info);
 
 #endif

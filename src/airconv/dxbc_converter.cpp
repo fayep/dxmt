@@ -395,8 +395,21 @@ llvm::Error convert_dxbc_pixel_shader(
                                )
                              : setup_binding_table2(shader_info, func_signature, module);
 
+  uint32_t fove_pos_arg = ~0u, fove_tex_arg = ~0u;
+  if (shader_flags & SM50_SHADER_FLAG_FOVEATE) {
+    bool table = shader_flags & SM50_SHADER_FLAG_FOVEATE_TABLE;
+    fove_pos_arg = fove_define_map_argument(func_signature, SM50_FOVE_BUFFER_POSITION, "dxmt_fove_position", table);
+    fove_tex_arg = fove_define_map_argument(func_signature, SM50_FOVE_BUFFER_TEXTURE, "dxmt_fove_texture", table);
+  }
+
   auto [function, function_metadata] =
     func_signature.CreateFunction(name, context, module, 0, false);
+
+  if (~fove_pos_arg) {
+    resource_map.fove_pos_map = function->getArg(fove_pos_arg);
+    resource_map.fove_tex_map = function->getArg(fove_tex_arg);
+    resource_map.fove_table = shader_flags & SM50_SHADER_FLAG_FOVEATE_TABLE;
+  }
 
   auto entry_bb = llvm::BasicBlock::Create(context, "entry", function);
   auto epilogue_bb = llvm::BasicBlock::Create(context, "epilogue", function);
@@ -520,8 +533,19 @@ llvm::Error convert_dxbc_compute_shader(
                              : setup_binding_table2(shader_info, func_signature, module);
   setup_tgsm(shader_info, resource_map, types, module);
 
+  uint32_t fove_tex_arg = ~0u;
+  if (shader_flags & SM50_SHADER_FLAG_FOVEATE)
+    fove_tex_arg = fove_define_map_argument(
+        func_signature, SM50_FOVE_BUFFER_TEXTURE, "dxmt_fove_texture", shader_flags & SM50_SHADER_FLAG_FOVEATE_TABLE
+    );
+
   auto [function, function_metadata] =
     func_signature.CreateFunction(name, context, module, 0, false);
+
+  if (~fove_tex_arg) {
+    resource_map.fove_tex_map = function->getArg(fove_tex_arg);
+    resource_map.fove_table = shader_flags & SM50_SHADER_FLAG_FOVEATE_TABLE;
+  }
 
   auto entry_bb = llvm::BasicBlock::Create(context, "entry", function);
   auto epilogue_bb = llvm::BasicBlock::Create(context, "epilogue", function);

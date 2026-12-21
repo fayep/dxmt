@@ -4,6 +4,7 @@
 #include "config/config.hpp"
 #include "d3d11_input_layout.hpp"
 #include "sha1/sha1_util.hpp"
+#include "dxmt_fove.hpp"
 #include <mutex>
 
 namespace dxmt {
@@ -18,6 +19,9 @@ getGlobalShaderFlag() {
       shader_flag |= SM50_SHADER_FLAG_SAMPLE_NAN_TO_ZERO;
     if (Config::getInstance().getOption<bool>("d3d11.defuseFma", false))
       shader_flag |= SM50_SHADER_FLAG_DEFUSE_FMA;
+    if (Foveation::enabled())
+      shader_flag |= Foveation::tableDecoder() ? (SM50_SHADER_FLAG_FOVEATE | SM50_SHADER_FLAG_FOVEATE_TABLE)
+                                               : SM50_SHADER_FLAG_FOVEATE;
   });
   return shader_flag;
 };

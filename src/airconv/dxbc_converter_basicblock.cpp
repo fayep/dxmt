@@ -238,6 +238,13 @@ IREffect init_input_reg(
           llvm::ConstantFP::get(ctx.types._float, 1), w_component
         );
         arg = ctx.builder.CreateInsertElement(arg, rcp_w, 3);
+        if (ctx.resource.fove_pos_map) {
+          // foveation: [[position]] is physical under a rate map; D3D's SV_Position is screen
+          auto xy = ctx.builder.CreateShuffleVector(arg, {0, 1});
+          xy = fove_map_coordinates(ctx.builder, ctx.module, ctx.resource.fove_pos_map, xy, false, ctx.resource.fove_table);
+          auto xy4 = ctx.builder.CreateShuffleVector(xy, {0, 1, 0, 0});
+          arg = ctx.builder.CreateShuffleVector(xy4, arg, {0, 1, 6, 7});
+        }
       }
       return store_at_vec4_array_masked(
         ctx.resource.input.ptr_float4, const_index, arg, mask

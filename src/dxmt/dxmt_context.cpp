@@ -67,7 +67,82 @@ ArgumentEncodingContext::ArgumentEncodingContext(CommandQueue &queue, WMT::Devic
   for (unsigned i = 0; i < kParityLane; i++) {
     fence_pool_[i] = device.newFence();
   }
+  fove_ = Foveation::enabled();
+  if (fove_)
+    Foveation::get().init(device);
 };
+
+void
+ArgumentEncodingContext::foveRenderPass(RenderEncoderData &info, const FoveAttachment *attachments, unsigned count) {
+  if (!fove_ || !count)
+    return;
+  auto &fove = Foveation::get();
+  fove.stats.passes++;
+  bool all_eye = true, any_ms = false, any_phys = false, any_screen = false;
+  for (unsigned i = 0; i < count; i++) {
+    auto &a = attachments[i];
+    if (a.view.mip_start != 0 || !fove.isEye(a.texture->width(), a.texture->height()))
+      all_eye = false;
+    if (a.texture->sampleCount() > 1)
+      any_ms = true;
+    if (a.texture->fove_layout == FoveLayoutPhysical)
+      any_phys = true;
+    if (a.texture->fove_layout == FoveLayoutScreen)
+      any_screen = true;
+  }
+  bool mapped = fove.active() && all_eye && (any_ms || any_phys) && fove.ready();
+  if (mapped && any_screen) {
+    // a mapped pass would LOAD screen-layout contents
+    char what[160];
+    snprintf(what, sizeof what, "a %u-attachment eye pass mixes physical/multisampled and screen-layout attachments", count);
+    fove.refuse(what);
+    mapped = false;
+  }
+  if (!mapped && any_phys) {
+    char what[200];
+    snprintf(what, sizeof what, "an unmapped pass (%u attachment(s), first %ux%u level %u, %u samples) loads a physical-layout attachment",
+             count, attachments[0].texture->width(), attachments[0].texture->height(), (unsigned)attachments[0].view.mip_start,
+             attachments[0].texture->sampleCount());
+    fove.refuse(what);
+  }
+  info.fove_mapped = mapped;
+  if (mapped)
+    fove.stats.mapped++;
+  if (fove.tracing(frame_id_)) {
+    static const char L[] = "aSP";
+    char line[1024];
+    int o = snprintf(line, sizeof line, "[fove] trace f%llu: (prev pass %llu physical binds) pass %s:",
+                     (unsigned long long)frame_id_, (unsigned long long)fove.trace_binds, mapped ? "MAPPED" : "plain");
+    for (unsigned i = 0; i < count && o < 900; i++) {
+      auto t = attachments[i].texture;
+      o += snprintf(line + o, sizeof line - o, " | %p %ux%u l%u s%u f%u %c%s", (void *)t, t->width(), t->height(),
+                    (unsigned)attachments[i].view.mip_start, t->sampleCount(), (unsigned)t->pixelFormat(),
+                    L[t->fove_layout], attachments[i].written ? " w" : " ro");
+    }
+    fprintf(stderr, "%s\n", line);
+    fove.trace_binds = 0;
+  }
+  for (unsigned i = 0; i < count; i++) {
+    if (attachments[i].written)
+      attachments[i].texture->fove_layout = mapped ? FoveLayoutPhysical : FoveLayoutScreen;
+  }
+}
+
+void
+ArgumentEncodingContext::foveCopy(Texture *src, Texture *dst, bool whole) {
+  if (!fove_)
+    return;
+  if (src->fove_layout == FoveLayoutPhysical) {
+    Foveation::get().stats.copies++;
+    if (!whole)
+      Foveation::get().refuse("a partial copy out of a physical-layout texture");
+    dst->fove_layout = FoveLayoutPhysical;
+  } else if (whole) {
+    dst->fove_layout = src->fove_layout;
+  } else {
+    dst->fove_layout = FoveLayoutScreen;
+  }
+}
 
 ArgumentEncodingContext::~ArgumentEncodingContext() {
   wsi::aligned_free(dummy_cbuffer_host_);
@@ -358,6 +433,20 @@ ArgumentEncodingContext::encodeShaderResources(
           encoded_buffer[arg.StructurePtrOffset] =
               access<stage>(srv.texture, viewIdChecked, ResourceAccess::Read).gpuResourceID;
           encoded_buffer[arg.StructurePtrOffset + 1] = TextureMetadata(srv.texture->arrayLength(viewIdChecked), 0);
+          if (fove_ && srv.texture->fove_layout == FoveLayoutPhysical) {
+            if ((stage == PipelineStage::Pixel || stage == PipelineStage::Compute) &&
+                TextureViewKey(viewIdChecked).mip_start == 0) {
+              encoded_buffer[arg.StructurePtrOffset + 1] |= SM50_FOVE_METADATA_PHYSICAL;
+              Foveation::get().stats.physical_binds++;
+              if (Foveation::get().tracing(frame_id_)) {
+                Foveation::get().trace_binds++;
+                fprintf(stderr, "[fove] trace   stage %u t%u %p %ux%u s%u\n", unsigned(stage), arg.SM50BindingSlot,
+                        (void *)srv.texture.ptr(), srv.texture->width(), srv.texture->height(), srv.texture->sampleCount());
+              }
+            } else {
+              Foveation::get().stats.odd_reads++;
+            }
+          }
           makeResident<stage, kind>(srv.texture.ptr(), viewIdChecked);
         } else {
           encoded_buffer[arg.StructurePtrOffset] = 0;
@@ -397,6 +486,12 @@ ArgumentEncodingContext::encodeShaderResources(
           auto viewIdChecked = uav.texture->checkViewUseArray(uav.viewId, arg.Flags & MTL_SM50_SHADER_ARGUMENT_TEXTURE_ARRAY);
           encoded_buffer[arg.StructurePtrOffset] = access<stage>(uav.texture, viewIdChecked, access_flags).gpuResourceID;
           encoded_buffer[arg.StructurePtrOffset + 1] = TextureMetadata(uav.texture->arrayLength(viewIdChecked), 0);
+          if (fove_) {
+            if (uav.texture->fove_layout == FoveLayoutPhysical)
+              Foveation::get().refuse("a UAV access to a physical-layout texture");
+            if (write)
+              uav.texture->fove_layout = FoveLayoutScreen;
+          }
           makeResident<stage, kind>(uav.texture.ptr(), viewIdChecked, read, write);
         } else {
           encoded_buffer[arg.StructurePtrOffset] = 0;
@@ -481,6 +576,8 @@ ArgumentEncodingContext::clearColor(Rc<Texture> &&texture, uint64_t viewId, unsi
   encoder_current = encoder_info;
 
   encoder_info->attachment = access(texture, viewId, ResourceAccess::Write);
+  if (fove_)
+    texture->fove_layout = FoveLayoutAny;
 
   currentFrameStatistics().clear_pass_count++;
 
@@ -505,6 +602,8 @@ ArgumentEncodingContext::clearDepthStencil(
   encoder_current = encoder_info;
 
   encoder_info->attachment = access(texture, viewId, ResourceAccess::Write);
+  if (fove_)
+    texture->fove_layout = FoveLayoutAny;
 
   currentFrameStatistics().clear_pass_count++;
   
@@ -525,6 +624,7 @@ ArgumentEncodingContext::resolveTexture(
 
   encoder_info->src = access(src, src_view, ResourceAccess::Read);
   encoder_info->dst = access(dst, dst_view, ResourceAccess::Write);
+  foveCopy(src.ptr(), dst.ptr(), true);
 
   endPass();
 };
@@ -896,6 +996,9 @@ ArgumentEncodingContext::flushCommands(WMT::CommandBuffer cmdbuf, uint64_t seqId
 
   QueryReadbacks readbacks{};
 
+  if (fove_)
+    Foveation::get().frame(frame_id_);
+
   if (auto count = vro_state_.reset()) {
     readbacks.visibility = std::make_unique<VisibilityResultReadback>(
         device_, seqId, count, pending_queries_
@@ -961,8 +1064,15 @@ ArgumentEncodingContext::flushCommands(WMT::CommandBuffer cmdbuf, uint64_t seqId
         assert(readbacks.visibility);
         render_pass_info.visibility_buffer = readbacks.visibility->visibility_result_heap;
       }
+      if (data->fove_mapped)
+        render_pass_info.rasterization_rate_map = Foveation::get().map();
       auto gpu_buffer_ = data->allocated_argbuf;
       auto encoder = cmdbuf.renderCommandEncoder(render_pass_info);
+      if (fove_) {
+        auto &fove = Foveation::get();
+        encoder.setFragmentBuffer(data->fove_mapped ? fove.mapBuffer() : fove.identityBuffer(), 0, SM50_FOVE_BUFFER_POSITION);
+        encoder.setFragmentBuffer(fove.mapBuffer(), 0, SM50_FOVE_BUFFER_TEXTURE);
+      }
       data->fence_wait.forEach(
           data->fence_wait_vertex, // if a fence is waited pre-raster, no need to wait again at fragment
           [&](auto id) { encoder.waitForFence(fence_pool_[id], WMTRenderStagePreRaster); },
@@ -1068,6 +1178,11 @@ ArgumentEncodingContext::flushCommands(WMT::CommandBuffer cmdbuf, uint64_t seqId
       encoder.encodeCommands((const wmtcmd_compute_nop *)&setcmd);
       setcmd.index = SM50_BINDING_INDEX_ARGUMENT_TABLE;
       encoder.encodeCommands((const wmtcmd_compute_nop *)&setcmd);
+      if (fove_) {
+        setcmd.buffer = Foveation::get().mapBuffer();
+        setcmd.index = SM50_FOVE_BUFFER_TEXTURE;
+        encoder.encodeCommands((const wmtcmd_compute_nop *)&setcmd);
+      }
       encoder.encodeCommands(&data->cmd_head);
       data->fence_update.forEach([&](auto id) { encoder.updateFence(fence_pool_[id]); });
       encoder.endEncoding();
@@ -1479,6 +1594,8 @@ ArgumentEncodingContext::isEncoderSignatureMatched(RenderEncoderData *r0, Render
   if (r0->dsv_readonly_flags != r1->dsv_readonly_flags)
     return false;
   if (r0->render_target_array_length != r1->render_target_array_length)
+    return false;
+  if (r0->fove_mapped != r1->fove_mapped)
     return false;
   /**
   In case two encoder has different argument buffer

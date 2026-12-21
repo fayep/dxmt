@@ -17,6 +17,7 @@
  */
 
 #pragma once
+#include "dxmt_fove.hpp"
 
 #include "Metal.hpp"
 #include "dxmt_buffer.hpp"
@@ -208,6 +209,7 @@ struct RenderEncoderData : EncoderData {
   bool use_tessellation = 0;
   bool use_geometry = 0;
   bool use_emulated_so = 0;
+  bool fove_mapped = 0;
   TileBarrierPSOKey tile_barrier_pso_key = {};
   WMT::RenderPipelineState last_pso = {};
 };
@@ -688,6 +690,16 @@ public:
       Rc<Texture> &&texture, uint64_t viewId, unsigned arrayLength, unsigned flag, float depth, uint8_t stencil
   );
   void resolveTexture(Rc<Texture> &&src, TextureViewKey src_view, Rc<Texture> &&dst, TextureViewKey dst_view);
+
+  /* foveation (dxmt_fove.hpp); no-ops unless DXMT_FOVE is on */
+  struct FoveAttachment {
+    Texture *texture;
+    TextureViewKey view;
+    bool written;
+  };
+  void foveRenderPass(RenderEncoderData &info, const FoveAttachment *attachments, unsigned count);
+  void foveCopy(Texture *src, Texture *dst, bool whole);
+  bool fove_ = false;
 
   RenderEncoderData *startRenderPass(
       uint8_t dsv_planar_flags, uint8_t dsv_readonly_flags, uint8_t render_target_count, uint64_t argument_buffer_size

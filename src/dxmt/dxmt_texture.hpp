@@ -275,6 +275,9 @@ public:
 
   TextureViewKey fullView;
 
+  /* foveation: FoveLayout of the contents, tracked on the encoder thread (dxmt_fove.hpp) */
+  uint8_t fove_layout = 0;
+
   Rc<TextureAllocation> allocate(Flags<TextureAllocationFlag> flags);
   Rc<TextureAllocation> allocate(Flags<TextureAllocationFlag> flags, WMT::Heap heap, uint64_t heap_offset = 0);
   Rc<TextureAllocation> import(mach_port_t mach_port);

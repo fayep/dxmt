@@ -192,6 +192,11 @@ struct io_binding_map {
 
   llvm::Value *gs_instance_id = nullptr;
 
+  // foveation: rasterization_rate_map_data buffers (constant i32*), null when off
+  llvm::Value *fove_pos_map = nullptr;
+  llvm::Value *fove_tex_map = nullptr;
+  bool fove_table = false;
+
   // special registers (output)
   llvm::AllocaInst *depth_output_reg = nullptr;
   llvm::AllocaInst *stencil_ref_reg = nullptr;
@@ -471,6 +476,16 @@ uint32_t next_pow2(uint32_t x);
 size_t estimate_payload_size(SM50ShaderInternal *pHullStage, float factor, uint32_t patch_per_group);
 
 size_t estimate_mesh_size(SM50ShaderInternal *pDomainStage, uint32_t max_potential_factor_int);
+
+/* foveation: air.map_{screen_to_physical,physical_to_screen}_coordinates on a float2 */
+llvm::Value *fove_map_coordinates(
+  llvm::IRBuilderBase &builder, llvm::Module &module, llvm::Value *map, llvm::Value *coord, bool to_physical,
+  bool table
+);
+/* foveation: define the rate-map buffer argument at a Metal buffer index */
+uint32_t fove_define_map_argument(
+  air::FunctionSignatureBuilder &func_signature, uint32_t index, const char *name, bool table
+);
 
 std::unique_ptr<BindingMap> setup_binding_table2(
     const ShaderInfo *shader_info, air::FunctionSignatureBuilder &func_signature, llvm::Module &module,

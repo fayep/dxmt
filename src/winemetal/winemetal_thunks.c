@@ -1331,3 +1331,12 @@ MTLTexture_getBytes(
   params.bytes_per_image = bytes_per_image;
   UNIX_CALL(145, &params);
 }
+
+WINEMETAL_API void
+MTLDevice_newRasterizationRateMap(obj_handle_t device, struct WMTRateMapInfo *info) {
+  struct unixcall_generic_obj_uint64_obj_ret params;
+  params.handle = device;
+  params.arg = PtrToUInt64(info);
+  params.ret = 0;
+  UNIX_CALL(146, &params);
+}

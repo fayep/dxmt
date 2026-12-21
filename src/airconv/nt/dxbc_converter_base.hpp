@@ -474,6 +474,10 @@ public:
 
   llvm::Value *ClampArrayIndex(llvm::Value *ShaderValue, llvm::Value *Metadata);
 
+  /* foveation: a read from a 2D texture in physical layout (metadata bit 63) at a screen coordinate */
+  llvm::Value *FoveRemapNormalized(const TextureResourceHandle &Tex, llvm::Value *Coord);
+  llvm::Value *FoveRemapTexel(const TextureResourceHandle &Tex, llvm::Value *Address);
+
   llvm::Value *GetSamplePos(llvm::Value *SampleCount, llvm::Value *Index);
 
   void HullGenerateWorkloadForTriangle(

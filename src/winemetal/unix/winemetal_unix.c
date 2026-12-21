@@ -480,6 +480,8 @@ _MTLCommandBuffer_renderCommandEncoder(void *obj) {
   descriptor.renderTargetHeight = info->render_target_height;
   descriptor.renderTargetWidth = info->render_target_width;
   descriptor.visibilityResultBuffer = (id<MTLBuffer>)info->visibility_buffer;
+  if (info->rasterization_rate_map)
+    descriptor.rasterizationRateMap = (id<MTLRasterizationRateMap>)info->rasterization_rate_map;
 
   if (info->tile_height && info->tile_width) {
     descriptor.tileWidth = info->tile_width;
@@ -3266,6 +3268,50 @@ _MTLTexture_getBytes(void *obj) {
   return STATUS_SUCCESS;
 }
 
+static NTSTATUS
+_MTLDevice_newRasterizationRateMap(void *obj) {
+  struct unixcall_generic_obj_uint64_obj_ret *params = obj;
+  struct WMTRateMapInfo *info = (struct WMTRateMapInfo *)params->arg;
+  id<MTLDevice> device = (id<MTLDevice>)params->handle;
+  info->ret_map = 0;
+  info->ret_buffer = 0;
+  info->ret_physical_width = 0;
+  info->ret_physical_height = 0;
+  if (![device supportsRasterizationRateMapWithLayerCount:1])
+    return STATUS_SUCCESS;
+  MTLRasterizationRateLayerDescriptor *layer = [[MTLRasterizationRateLayerDescriptor alloc]
+      initWithSampleCount:MTLSizeMake(info->h_count, info->v_count, 0)
+               horizontal:(const float *)info->h_curve.ptr
+                 vertical:(const float *)info->v_curve.ptr];
+  MTLRasterizationRateMapDescriptor *desc = [MTLRasterizationRateMapDescriptor
+      rasterizationRateMapDescriptorWithScreenSize:MTLSizeMake(info->screen_width, info->screen_height, 1)
+                                             layer:layer];
+  id<MTLRasterizationRateMap> map = [device newRasterizationRateMapWithDescriptor:desc];
+  [layer release];
+  if (!map)
+    return STATUS_SUCCESS;
+  MTLSizeAndAlign sa = map.parameterBufferSizeAndAlign;
+  id<MTLBuffer> buffer = [device newBufferWithLength:sa.size options:MTLResourceStorageModeShared];
+  [map copyParameterDataToBuffer:buffer offset:0];
+  MTLSize phys = [map physicalSizeForLayer:0];
+  info->ret_map = (obj_handle_t)map;
+  info->ret_buffer = (obj_handle_t)buffer;
+  info->ret_physical_width = (uint32_t)phys.width;
+  info->ret_physical_height = (uint32_t)phys.height;
+  if (info->tables.ptr) {
+    float *t = (float *)info->tables.ptr;
+    for (uint32_t i = 0; i <= info->screen_width; i++)
+      *t++ = [map mapScreenToPhysicalCoordinates:(MTLCoordinate2D){(float)i, 0} forLayer:0].x;
+    for (uint32_t i = 0; i <= info->screen_height; i++)
+      *t++ = [map mapScreenToPhysicalCoordinates:(MTLCoordinate2D){0, (float)i} forLayer:0].y;
+    for (uint32_t i = 0; i <= phys.width; i++)
+      *t++ = [map mapPhysicalToScreenCoordinates:(MTLCoordinate2D){(float)i, 0} forLayer:0].x;
+    for (uint32_t i = 0; i <= phys.height; i++)
+      *t++ = [map mapPhysicalToScreenCoordinates:(MTLCoordinate2D){0, (float)i} forLayer:0].y;
+  }
+  return STATUS_SUCCESS;
+}
+
 /*
  * Definition from cache.c
  */
@@ -3423,6 +3469,7 @@ const void *__wine_unix_call_funcs[] = {
     &_MTLDevice_newIndirectCommandBuffer,
     &_MTLDevice_newLibraryWithSource,
     &_MTLTexture_getBytes,
+    &_MTLDevice_newRasterizationRateMap,
 };
 
 #ifndef DXMT_NATIVE
@@ -3573,5 +3620,6 @@ const void *__wine_unix_call_wow64_funcs[] = {
     &_MTLDevice_newIndirectCommandBuffer,
     &_MTLDevice_newLibraryWithSource,
     &_MTLTexture_getBytes,
+    &_MTLDevice_newRasterizationRateMap,
 };
 #endif

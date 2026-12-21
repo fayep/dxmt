@@ -1412,6 +1412,8 @@ Converter::operator()(const InstLoad &load) {
   if (!Offset->isNullValue())
     Address = ir.CreateAdd(Address, Offset);
 
+  Address = FoveRemapTexel(*Tex, Address);
+
   if (OOB)
     Address = ir.CreateSelect(OOB, llvm::ConstantInt::getAllOnesValue(Address->getType()), Address);
 
@@ -1526,8 +1528,79 @@ Converter::ClampArrayIndex(llvm::Value *ShaderValue, llvm::Value *Metadata) {
   auto rounded = air.CreateFPUnOp(AIRBuilder::rint, ShaderValue);
   auto integer = air.CreateConvertToSigned(rounded);
   auto positive_integer = air.CreateIntBinOp(AIRBuilder::max, integer, ir.getInt32(0), true);
-  auto max_index = ir.CreateSub(DecodeTextureArrayLength(Metadata), ir.getInt32(1));
+  auto array_length = DecodeTextureArrayLength(Metadata);
+  if (res.fove_tex_map) // bit 63 is the foveation layout flag
+    array_length = ir.CreateAnd(array_length, ir.getInt32(0x7fffffff));
+  auto max_index = ir.CreateSub(array_length, ir.getInt32(1));
   return air.CreateIntBinOp(AIRBuilder::min, positive_integer, max_index, true);
+}
+
+static bool
+FoveIs2D(llvm::air::Texture::ResourceKind Kind, bool Multisampled) {
+  using namespace llvm::air;
+  switch (Kind) {
+  case Texture::texture2d:
+  case Texture::depth2d:
+  case Texture::texture2d_array:
+  case Texture::depth2d_array:
+    return true;
+  case Texture::texture2d_ms:
+  case Texture::depth_2d_ms:
+  case Texture::texture2d_ms_array:
+  case Texture::depth_2d_ms_array:
+    return Multisampled;
+  default:
+    return false;
+  }
+}
+
+/* Branch on the (uniform) physical-layout bit, so a texture in screen layout costs one compare. */
+template <typename F>
+static llvm::Value *
+FoveBranch(llvm::IRBuilderBase &ir, llvm::Value *Metadata, llvm::Value *Value, F &&Remap) {
+  auto Physical = ir.CreateICmpSLT(Metadata, ir.getInt64(0));
+  auto From = ir.GetInsertBlock();
+  auto Fn = From->getParent();
+  auto &Context = ir.getContext();
+  auto Then = llvm::BasicBlock::Create(Context, "fove_physical", Fn);
+  auto Join = llvm::BasicBlock::Create(Context, "fove_join", Fn);
+  ir.CreateCondBr(Physical, Then, Join);
+  ir.SetInsertPoint(Then);
+  auto Remapped = Remap(Value);
+  auto ThenEnd = ir.GetInsertBlock();
+  ir.CreateBr(Join);
+  ir.SetInsertPoint(Join);
+  auto Phi = ir.CreatePHI(Value->getType(), 2);
+  Phi->addIncoming(Remapped, ThenEnd);
+  Phi->addIncoming(Value, From);
+  return Phi;
+}
+
+llvm::Value *
+Converter::FoveRemapNormalized(const TextureResourceHandle &Tex, llvm::Value *Coord) {
+  using namespace llvm::air;
+  if (!res.fove_tex_map || !Tex.Metadata || !Coord || !FoveIs2D(Tex.Logical, false))
+    return Coord;
+  return FoveBranch(ir, Tex.Metadata, Coord, [&](llvm::Value *UV) {
+    auto W = air.CreateTextureQuery(Tex.Texture, Tex.Handle, Texture::width, ir.getInt32(0));
+    auto H = air.CreateTextureQuery(Tex.Texture, Tex.Handle, Texture::height, ir.getInt32(0));
+    llvm::Value *Size = llvm::ConstantFP::getNullValue(air.getFloatTy(2));
+    Size = ir.CreateInsertElement(Size, ir.CreateUIToFP(W, air.getFloatTy()), 0ull);
+    Size = ir.CreateInsertElement(Size, ir.CreateUIToFP(H, air.getFloatTy()), 1ull);
+    auto P = fove_map_coordinates(ir, *ir.GetInsertBlock()->getModule(), res.fove_tex_map, ir.CreateFMul(UV, Size), true, res.fove_table);
+    return ir.CreateFDiv(P, Size);
+  });
+}
+
+llvm::Value *
+Converter::FoveRemapTexel(const TextureResourceHandle &Tex, llvm::Value *Address) {
+  if (!res.fove_tex_map || !Tex.Metadata || !Address || !FoveIs2D(Tex.Logical, true))
+    return Address;
+  return FoveBranch(ir, Tex.Metadata, Address, [&](llvm::Value *Texel) {
+    auto Centre = ir.CreateFAdd(ir.CreateSIToFP(Texel, air.getFloatTy(2)), llvm::ConstantFP::get(air.getFloatTy(2), 0.5));
+    auto P = fove_map_coordinates(ir, *ir.GetInsertBlock()->getModule(), res.fove_tex_map, Centre, true, res.fove_table);
+    return ir.CreateFPToSI(air.CreateFPUnOp(llvm::air::AIRBuilder::floor, P), Texel->getType());
+  });
 }
 
 void
@@ -1593,6 +1666,8 @@ Converter::operator()(const InstSample &sample) {
     return;
   }
 
+  Coord = FoveRemapNormalized(*Tex, Coord);
+
   auto [Value, Residency] = air.CreateSample(
       Tex->Texture, Tex->Handle, SamplerHandle, Coord, ArrayIndex, sample.offsets, sample_bias{Sampler->Bias},
       sample_min_lod_clamp{MinLODClamp}
@@ -1657,6 +1732,8 @@ Converter::operator()(const InstSampleLOD &sample) {
   default:
     return;
   }
+
+  Coord = FoveRemapNormalized(*Tex, Coord);
 
   llvm::Value *LOD = ir.CreateFAdd(LoadOperand(sample.src_lod, kMaskComponentX), Sampler->Bias);
 
@@ -1728,6 +1805,8 @@ Converter::operator()(const InstSampleBias &sample) {
   default:
     return;
   }
+
+  Coord = FoveRemapNormalized(*Tex, Coord);
 
   auto Bias = ir.CreateFAdd(Sampler->Bias, LoadOperand(sample.src_bias, kMaskComponentX));
 
@@ -1822,6 +1901,8 @@ Converter::operator()(const InstSampleDerivative &sample) {
     return;
   }
 
+  Coord = FoveRemapNormalized(*Tex, Coord);
+
   auto [Value, Residency] = air.CreateSampleGrad(
       Tex->Texture, Tex->Handle, SamplerHandle, Coord, ArrayIndex, DDX, DDY, MinLODClamp, sample.offsets
   );
@@ -1879,6 +1960,8 @@ Converter::operator()(const InstSampleCompare &sample) {
   default:
     return;
   }
+
+  Coord = FoveRemapNormalized(*Tex, Coord);
 
   auto [Value, Residency] = //
       sample.level_zero     //
@@ -1945,6 +2028,8 @@ Converter::operator()(const InstGather &sample) {
     return;
   }
 
+  Coord = FoveRemapNormalized(*Tex, Coord);
+
   auto [Value, Residency] =
       air.CreateGather(Tex->Texture, Tex->Handle, SamplerHandle, Coord, ArrayIndex, Offset, Component);
 
@@ -1997,6 +2082,8 @@ Converter::operator()(const InstGatherCompare &sample) {
   default:
     return;
   }
+
+  Coord = FoveRemapNormalized(*Tex, Coord);
 
   auto [Value, Residency] =
       air.CreateGatherCompare(Tex->Texture, Tex->Handle, SamplerHandle, Coord, ArrayIndex, Reference, Offset);
